@@ -33,6 +33,7 @@ export type LecturaAmbiental = {
   voltage?: number;
   current?: number;
   humidity?: number;
+  uv?: number;
   timestamp?: number;
 };
 
@@ -41,7 +42,7 @@ export async function guardarLectura(lectura: LecturaAmbiental) {
     throw new Error("La estación es obligatoria.");
   }
 
-  const variables = [lectura.voltage, lectura.current, lectura.humidity];
+  const variables = [lectura.voltage, lectura.current, lectura.humidity, lectura.uv];
   if (!variables.some((value) => value !== undefined)) {
     throw new Error("La lectura debe incluir al menos una variable.");
   }
@@ -62,6 +63,10 @@ export async function guardarLectura(lectura: LecturaAmbiental) {
     (lectura.humidity < 0 || lectura.humidity > 100)
   ) {
     throw new Error("La humedad debe estar entre 0 y 100 por ciento.");
+  }
+
+  if (lectura.uv !== undefined && lectura.uv < 0) {
+    throw new Error("El índice UV no puede ser negativo.");
   }
 
   const newMeasurement = await addDoc(collection(database, "measurements"), {

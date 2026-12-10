@@ -1,7 +1,14 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
+import { DailyEnergyChart, PerformanceRing, ProductionChart, SunArc, performanceColor } from "../components/ecosens/EcoCharts";
 import {
+  HIGH_UV,
+  LOW_PERFORMANCE,
+  averagePerformance,
+  dailySummaries,
   demoAlerts,
+  productionTimeline,
+  energyWh,
   measurements,
   stations,
   type DemoAlert,
@@ -9,14 +16,20 @@ import {
   type Station,
 } from "../data/ecoSensMockData";
 
-type MetricKey = "voltage" | "current" | "humidity";
-type HeatmapMetric = "power" | "voltage" | "current" | "records";
+type MetricKey = "power" | "voltage" | "current" | "humidity" | "uv";
+type HeatmapMetric = "energy" | "performance" | "uv" | "voltage" | "current" | "records";
 
 const metricDetails: Record<MetricKey, { label: string; unit: string; color: string }> = {
+  power: { label: "Potencia", unit: "W", color: "#e07b12" },
   voltage: { label: "Voltaje", unit: "V", color: "#168452" },
   current: { label: "Corriente", unit: "A", color: "#4389d1" },
-  humidity: { label: "Humedad", unit: "%", color: "#d7a63b" },
+  humidity: { label: "Humedad", unit: "%", color: "#0f9aa8" },
+  uv: { label: "Radiación UV", unit: "UVI", color: "#7a4fd0" },
 };
+
+/** Lo que mide la estación. La potencia no se mide: se calcula como V × A. */
+const sensorKeys: MetricKey[] = ["voltage", "current", "humidity", "uv"];
+const allKeys: MetricKey[] = ["power", ...sensorKeys];
 
 function formatTime(timestamp: number, withDate = false) {
   return new Intl.DateTimeFormat("es-EC", {
@@ -107,12 +120,12 @@ function MetricCard({
   label: string;
   value: string;
   unit?: string;
-  tone: "green" | "blue" | "gold" | "slate";
+  tone: "green" | "blue" | "gold" | "slate" | "power" | "uv" | "alert";
   note: string;
   icon: string;
 }) {
   return (
-    <article className="eco-metric-card">
+    <article className={`eco-metric-card card-${tone}`}>
       <div className={`eco-metric-icon tone-${tone}`} aria-hidden="true">
         {icon}
       </div>
@@ -123,6 +136,95 @@ function MetricCard({
       </div>
       <p className="eco-metric-note">{note}</p>
     </article>
+  );
+}
+
+/** Tarjetas de la última lectura: potencia frente a la nominal, UV y rendimiento del panel. */
+function StationLiveCards({ station, readings }: { station: Station; readings: Measurement[] }) {
+  const latest = readings[0];
+  const online = station.status === "online";
+  const when = online ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`;
+  const power = latest?.power ?? station.voltage * station.current;
+  // Rendimiento de las últimas 24 h con sol: una sola lectura nocturna no dice nada.
+  const performance = averagePerformance(readings.filter((item) =>
+    item.timestamp >= (latest?.timestamp ?? Date.now()) - 24 * 60 * 60 * 1000 && (item.uv ?? 0) >= HIGH_UV,
+  ));
+  const blocked = performance !== null && performance < LOW_PERFORMANCE;
+  return (
+    <>
+      <MetricCard label={online ? "Potencia actual" : "Última potencia"} value={power.toFixed(1)} unit="W" tone="power" note={`${Math.round((power / station.ratedPower) * 100)}% de su potencia nominal (${station.ratedPower} W)`} icon="☀" />
+      <MetricCard label="Radiación UV" value={latest?.uv?.toFixed(1) ?? "—"} unit="UVI" tone="uv" note={when} icon="◐" />
+      <MetricCard
+        label="Rendimiento del panel"
+        value={performance === null ? "—" : `${Math.round(performance * 100)}`}
+        unit={performance === null ? undefined : "%"}
+        tone={blocked ? "alert" : "green"}
+        note={performance === null ? "Sin horas de sol fuerte en las últimas 24 h" : blocked ? "⚠ Rinde poco con mucho sol: revisar sombra o suciedad" : "Frente a lo esperado por el UV · últimas 24 h"}
+        icon={blocked ? "!" : "✓"}
+      />
+      <MetricCard label={online ? "Voltaje · corriente" : "Último V · A"} value={`${latest?.voltage ?? station.voltage} V`} unit={`· ${latest?.current ?? station.current} A`} tone="blue" note={`Humedad ${latest?.humidity ?? "—"}% · ${when}`} icon="ϟ" />
+    </>
+  );
+}
+
+
+const DAY = 24 * 60 * 60 * 1000;
+
+function stationReadings(stationId?: string, since = 0) {
+  return measurements.filter((item) => (!stationId || item.stationId === stationId) && item.timestamp >= since);
+}
+
+function startOfToday() {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+function formatPercent(value: number | null) {
+  return value === null ? "—" : `${Math.round(value * 100)}%`;
+}
+
+function formatDay(day: string) {
+  return new Intl.DateTimeFormat("es-EC", { weekday: "short", day: "numeric", month: "short" }).format(new Date(`${day}T12:00:00`));
+}
+
+/** Mini barras de energía (sin ejes) para tarjetas. */
+function EnergySparkBars({ days }: { days: ReturnType<typeof dailySummaries> }) {
+  const max = Math.max(...days.map((day) => day.energy), 1);
+  return (
+    <div className="eco-spark-bars" aria-hidden="true">
+      {days.map((day) => <i key={day.day} title={`${day.day}: ${Math.round(day.energy)} Wh`} style={{ height: `${Math.max(6, (day.energy / max) * 100)}%`, background: day.count ? performanceColor(day.performance) : "#e4e9e6" }} />)}
+    </div>
+  );
+}
+
+function StationHealthCard({ station }: { station: Station }) {
+  const week = dailySummaries(stationReadings(station.id, Date.now() - 8 * DAY), 7);
+  const weekEnergy = week.reduce((sum, day) => sum + day.energy, 0);
+  const performance = averagePerformance(stationReadings(station.id, Date.now() - 3 * DAY).filter((item) => (item.uv ?? 0) >= HIGH_UV));
+  const blocked = demoAlerts.some((alert) => alert.id === `obstruction-${station.id}` && !alert.resolved);
+  const online = station.status === "online";
+  return (
+    <Link to={`/stations/${station.id}`} className={`eco-health-card ${blocked ? "is-blocked" : ""} ${online ? "" : "is-offline"}`}>
+      <div className="eco-health-card-top">
+        <span className="eco-health-avatar">☀</span>
+        <span><strong>{station.name}</strong><small>{station.id} · panel de {station.ratedPower} W</small></span>
+        <StatusBadge online={online} />
+      </div>
+      <div className="eco-health-card-body">
+        <div>
+          <span className="eco-health-label">Energía · 7 días</span>
+          <strong className="eco-health-value">{(weekEnergy / 1000).toFixed(2)} <small>kWh</small></strong>
+          <EnergySparkBars days={week} />
+        </div>
+        <div className="eco-health-ring">
+          <PerformanceRing value={performance} size={112} label="vs. sol" />
+        </div>
+      </div>
+      <p className={`eco-health-status ${blocked ? "is-bad" : online ? "is-good" : "is-muted"}`}>
+        {blocked ? "⚠ Rinde poco con sol fuerte: revisar si algo lo tapa" : online ? "✓ Produce según el sol disponible" : `Sin señal · ${formatRelativeTime(station.lastSeenMinutes)}`}
+      </p>
+    </Link>
   );
 }
 
@@ -311,7 +413,7 @@ function MeasurementRows({
   data: Measurement[];
   metric?: MetricKey | "all";
 }) {
-  const metrics = metric === "all" ? (["voltage", "current", "humidity"] as MetricKey[]) : [metric];
+  const metrics = metric === "all" ? allKeys : [metric];
 
   return (
     <div className="eco-table-wrap">
@@ -334,31 +436,6 @@ function MeasurementRows({
   );
 }
 
-function LatestReadings({ data = measurements }: { data?: Measurement[] }) {
-  const latest = [...data].sort((a, b) => b.timestamp - a.timestamp).slice(0, 5);
-  return (
-    <div className="eco-table-wrap">
-      <table className="eco-table">
-        <thead><tr><th>Estación</th><th>Voltaje</th><th>Corriente</th><th>Humedad</th><th>Fecha y hora</th></tr></thead>
-        <tbody>
-          {latest.map((reading) => {
-            const station = stations.find((item) => item.id === reading.stationId);
-            return (
-              <tr key={reading.id}>
-                <td>{station?.id ?? reading.stationId}</td>
-                <td>{reading.voltage ?? "—"} V</td>
-                <td>{reading.current ?? "—"} A</td>
-                <td>{reading.humidity ?? "—"}%</td>
-                <td>{formatTime(reading.timestamp)}</td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
 function exportCsv(filename: string, rows: Array<Array<string | number>>) {
   const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
   const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
@@ -370,84 +447,84 @@ function exportCsv(filename: string, rows: Array<Array<string | number>>) {
 }
 
 function downloadMeasurements(data: Measurement[], filename = "ecosens-mediciones.csv") {
+  // Datos crudos, una fila por lectura, en orden cronológico para análisis externo.
   exportCsv(filename, [
-    ["stationId", "voltage", "current", "humidity", "timestamp"],
-    ...data.map((item) => [
+    ["estacion", "fecha_hora_local", "fecha_hora_utc", "voltaje_V", "corriente_A", "potencia_W", "humedad_pct", "uv_indice"],
+    ...[...data].sort((a, b) => a.timestamp - b.timestamp).map((item) => [
       item.stationId,
+      new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeStyle: "medium" }).format(item.timestamp),
+      new Date(item.timestamp).toISOString(),
       item.voltage ?? "",
       item.current ?? "",
+      item.power ?? "",
       item.humidity ?? "",
-      new Date(item.timestamp).toISOString(),
+      item.uv ?? "",
     ]),
   ]);
 }
 
 export function EcoDashboard() {
   const onlineStations = stations.filter((station) => station.status === "online");
-  const average = (key: MetricKey) =>
-    (onlineStations.reduce((sum, station) => sum + station[key], 0) / onlineStations.length).toFixed(1);
-  const firstStationMeasurements = measurements.filter((item) =>
-    item.stationId === "EST-001" && item.timestamp >= Date.now() - 24 * 60 * 60 * 1000,
-  );
-  const recent = [...measurements]
-    .filter((item) => item.timestamp >= Date.now() - 24 * 60 * 60 * 1000)
-    .sort((a, b) => b.timestamp - a.timestamp);
-  const incompleteCount = recent.filter((reading) =>
-    (["voltage", "current", "humidity"] as MetricKey[]).some((key) => reading[key] === undefined),
-  ).length;
+  const today = stationReadings(undefined, startOfToday());
+  const timeline = productionTimeline(today);
+  const energyToday = energyWh(today);
+  const expectedToday = timeline.reduce((sum, point, index) => index ? sum + (point.expected + timeline[index - 1].expected) / 2 * ((point.timestamp - timeline[index - 1].timestamp) / (60 * 60 * 1000)) : sum, 0);
+  const peak = timeline.reduce<typeof timeline[number] | undefined>((best, point) => !best || point.actual > best.actual ? point : best, undefined);
+  const last = timeline[timeline.length - 1];
+  const hour = new Date().getHours();
+  const isDay = hour >= 6 && hour < 18;
+  const ratedTotal = onlineStations.reduce((sum, station) => sum + station.ratedPower, 0);
+  const obstructionAlerts = demoAlerts.filter((alert) => alert.id.startsWith("obstruction-") && !alert.resolved);
+  const pendingAlerts = demoAlerts.filter((alert) => !alert.resolved);
+  const month = dailySummaries(stationReadings(undefined, Date.now() - 31 * DAY), 30);
+  const monthEnergy = month.reduce((sum, day) => sum + day.energy, 0);
 
   return (
     <div className="eco-page">
-      <PageHeading
-        eyebrow={new Intl.DateTimeFormat("es-EC", { weekday: "long", day: "numeric", month: "long" }).format(Date.now())}
-        title="Resumen general"
-        description="Una vista rápida del estado de las estaciones y sus últimas mediciones."
-        action={<span className="eco-demo-label"><span /> Datos simulados</span>}
-      />
-      <div className="eco-metric-grid">
-        <MetricCard label="Estaciones registradas" value={String(stations.length)} tone="green" note="En el sistema" icon="⌖" />
-        <MetricCard label="Estaciones conectadas" value={`${onlineStations.length} de ${stations.length}`} tone="blue" note="Actualización reciente" icon="◉" />
-        <MetricCard label="Voltaje promedio" value={average("voltage")} unit="V" tone="gold" note="Estaciones conectadas" icon="ϟ" />
-        <MetricCard label="Corriente promedio" value={average("current")} unit="A" tone="blue" note="Estaciones conectadas" icon="↗" />
-        <MetricCard label="Humedad promedio" value={average("humidity")} unit="%" tone="slate" note="Estaciones conectadas" icon="≈" />
-      </div>
+      <section className={`eco-hero ${isDay ? "is-day" : "is-night"}`}>
+        <div className="eco-hero-copy">
+          <p className="eco-eyebrow">{new Intl.DateTimeFormat("es-EC", { weekday: "long", day: "numeric", month: "long" }).format(Date.now())} · Guayaquil</p>
+          <h1>{isDay ? `Los paneles están generando ${Math.round(last?.actual ?? 0)} W` : "De noche: los paneles descansan"}</h1>
+          <p>{isDay
+            ? `UV actual ${last?.uv.toFixed(1) ?? "—"} · ${onlineStations.length} de ${stations.length} estaciones conectadas`
+            : `Hoy se generaron ${(energyToday / 1000).toFixed(2)} kWh${peak ? `, con el pico de ${Math.round(peak.actual)} W a las ${formatTime(peak.timestamp)}` : ""}.`}</p>
+          <div className="eco-hero-stats">
+            <div><span>Energía hoy</span><strong>{(energyToday / 1000).toFixed(2)} <small>kWh</small></strong></div>
+            <div><span>Aprovechamiento del sol</span><strong>{expectedToday ? `${Math.round((energyToday / expectedToday) * 100)}%` : "—"}</strong></div>
+            <div><span>Últimos 30 días</span><strong>{(monthEnergy / 1000).toFixed(1)} <small>kWh</small></strong></div>
+          </div>
+        </div>
+        <SunArc />
+        <span className="eco-demo-label eco-hero-badge"><span /> Datos simulados</span>
+      </section>
+
+      {obstructionAlerts.length > 0 && (
+        <Link to="/alerts" className="eco-callout is-bad">
+          <span className="eco-callout-icon">!</span>
+          <span><strong>{obstructionAlerts.length === 1 ? "Un panel necesita revisión" : `${obstructionAlerts.length} paneles necesitan revisión`}</strong><small>{obstructionAlerts.map((alert) => `${alert.stationId}: ${alert.description}`).join(" ")}</small></span>
+          <span className="eco-callout-action">Ver alertas →</span>
+        </Link>
+      )}
 
       <div className="eco-dashboard-grid">
-        <Panel title="Tendencia de mediciones" subtitle="Estación Prosperina 01 · últimas 24 horas" className="eco-panel-chart">
-          <div className="eco-chart-legend">
-            <span><i className="legend-green" /> Voltaje</span>
-            <span><i className="legend-blue" /> Corriente</span>
-            <span><i className="legend-gold" /> Humedad</span>
-          </div>
-          <div className="eco-trend-grid">
-            {(["voltage", "current", "humidity"] as MetricKey[]).map((metric) => (
-              <div key={metric} className="eco-mini-trend">
-                <p>{metricDetails[metric].label}</p>
-                <TrendChart data={firstStationMeasurements} metric={metric} compact />
-              </div>
-            ))}
-          </div>
+        <Panel title="Producción de hoy" subtitle={`Todas las estaciones · capacidad instalada ${ratedTotal} W`} className="eco-panel-chart">
+          <ProductionChart points={timeline} />
+          <p className="eco-chart-caption">Si la línea naranja queda muy por debajo de la morada en horas de sol, algún panel está produciendo menos de lo que el sol permite.</p>
         </Panel>
-        <Panel title="Resumen de estaciones" subtitle="Estado de comunicación">
-          <div className="eco-station-list">
-            {stations.map((station) => (
-              <Link to={`/stations/${station.id}`} className="eco-station-list-item" key={station.id}>
-                <span className={`eco-station-symbol ${station.status === "online" ? "" : "offline"}`}>⌁</span>
-                <span className="eco-station-list-info"><strong>{station.name}</strong><small>{station.location}</small></span>
-                <StatusBadge online={station.status === "online"} />
-              </Link>
-            ))}
+        <Panel title="Lo que pasa ahora" subtitle="Estado de la red">
+          <div className="eco-now-list">
+            <div><span className="eco-now-dot tone-green">◉</span><p><strong>{onlineStations.length} de {stations.length}</strong> estaciones enviando datos</p></div>
+            <div><span className="eco-now-dot tone-power">☀</span><p><strong>{peak ? `${Math.round(peak.actual)} W` : "—"}</strong> pico de hoy{peak ? ` a las ${formatTime(peak.timestamp)}` : ""}</p></div>
+            <div><span className="eco-now-dot tone-uv">◐</span><p><strong>UV {Math.max(0, ...today.map((item) => item.uv ?? 0)).toFixed(1)}</strong> máximo de hoy</p></div>
+            <div><span className={`eco-now-dot ${pendingAlerts.length ? "tone-alert" : "tone-green"}`}>!</span><p><strong>{pendingAlerts.length}</strong> alertas pendientes</p></div>
           </div>
-          <Link className="eco-panel-link" to="/stations">Ver todas las estaciones <span>→</span></Link>
+          <Link className="eco-panel-link" to="/monitoring">Ver monitoreo en vivo <span>→</span></Link>
         </Panel>
-        <Panel title="Mediciones recientes" subtitle="Últimos datos recibidos" className="eco-panel-wide">
-          <LatestReadings data={recent.slice(0, 5)} />
-        </Panel>
-        <Link className="eco-system-summary" to="/insights">
-          <span className="eco-system-summary-icon">✳</span>
-          <span><strong>Estado general del sistema</strong><small>{onlineStations.length} de {stations.length} estaciones conectadas · {incompleteCount} registros incompletos en las últimas 24 horas</small></span>
-          <span className="eco-system-summary-action">Ver resumen →</span>
-        </Link>
+      </div>
+
+      <div className="eco-section-title"><h2>Estaciones</h2><Link className="eco-text-link" to="/stations">Ver todas →</Link></div>
+      <div className="eco-health-grid">
+        {stations.map((station) => <StationHealthCard key={station.id} station={station} />)}
       </div>
     </div>
   );
@@ -463,17 +540,20 @@ export function StationsPage() {
 
   return (
     <div className="eco-page">
-      <PageHeading eyebrow="Inventario · datos demostrativos" title="Estaciones" description="Consulta el identificador, la ubicación registrada, las variables disponibles y el estado de conexión." action={<span className="eco-count-label">{stations.length} estaciones de ejemplo</span>} />
-      <Panel title="Todas las estaciones" subtitle="Las ubicaciones se completarán cuando se registren los datos de las estaciones reales">
-        <div className="eco-filters">
-          <input className="eco-input eco-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por nombre, código o ubicación" aria-label="Buscar estaciones" />
-          <select className="eco-input" value={status} onChange={(event) => setStatus(event.target.value)} aria-label="Filtrar por estado">
-            <option value="all">Todos los estados</option><option value="online">Conectadas</option><option value="offline">Sin conexión</option>
-          </select>
-        </div>
+      <PageHeading eyebrow="Inventario · datos demostrativos" title="Estaciones" description="Cada estación con su panel: cuánto generó esta semana y si está rindiendo según el sol." action={<span className="eco-count-label">{stations.length} estaciones · {stations.reduce((sum, station) => sum + station.ratedPower, 0)} W instalados</span>} />
+      <div className="eco-filters eco-toolbar-card">
+        <input className="eco-input eco-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Buscar por nombre, código o ubicación" aria-label="Buscar estaciones" />
+        <select className="eco-input" value={status} onChange={(event) => setStatus(event.target.value)} aria-label="Filtrar por estado">
+          <option value="all">Todos los estados</option><option value="online">Conectadas</option><option value="offline">Sin conexión</option>
+        </select>
+      </div>
+      <div className="eco-health-grid">
+        {filtered.map((station) => <StationHealthCard key={station.id} station={station} />)}
+      </div>
+      {filtered.length === 0 && <p className="eco-empty">No se encontraron estaciones.</p>}
+      <Panel title="Ficha técnica" subtitle="Las ubicaciones se completarán cuando se registren las estaciones reales">
         <StationRows data={filtered} />
       </Panel>
-      {filtered.length === 0 && <p className="eco-empty">No se encontraron estaciones.</p>}
     </div>
   );
 }
@@ -485,29 +565,47 @@ export function StationDetailPage() {
   if (!station) {
     return <div className="eco-page"><PageHeading eyebrow="Estaciones" title="Estación no encontrada" description="No existe una estación con ese código en los datos de demostración." /><Link className="eco-button" to="/stations">Volver a estaciones</Link></div>;
   }
-  const readings = measurements.filter((item) => item.stationId === station.id).sort((a, b) => b.timestamp - a.timestamp);
-  const latest = readings[0];
-  const recentTrend = readings.filter((item) => item.timestamp >= Date.now() - 24 * 60 * 60 * 1000).reverse();
+  const month = dailySummaries(stationReadings(station.id, Date.now() - 31 * DAY), 30);
+  const withData = month.filter((day) => day.count);
+  const monthEnergy = month.reduce((sum, day) => sum + day.energy, 0);
+  const best = withData.reduce<typeof month[number] | undefined>((top, day) => !top || day.energy > top.energy ? day : top, undefined);
+  const badDays = month.filter((day) => day.performance !== null && day.performance < LOW_PERFORMANCE);
+  const performance = averagePerformance(stationReadings(station.id, Date.now() - 7 * DAY).filter((item) => (item.uv ?? 0) >= HIGH_UV));
+  const events = demoAlerts.filter((alert) => alert.stationId === station.id).sort((a, b) => b.timestamp - a.timestamp);
   return (
     <div className="eco-page">
       <button className="eco-back-button" onClick={() => navigate("/stations")}>← Volver a estaciones</button>
-      <PageHeading eyebrow={station.id} title={station.name} description={station.location} action={<StatusBadge online={station.status === "online"} />} />
-      <div className="eco-metric-grid">
-        <MetricCard label={station.status === "online" ? "Voltaje actual" : "Último voltaje"} value={String(latest?.voltage ?? station.voltage)} unit="V" tone="green" note={station.status === "online" ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="ϟ" />
-        <MetricCard label={station.status === "online" ? "Corriente actual" : "Última corriente"} value={String(latest?.current ?? station.current)} unit="A" tone="blue" note={station.status === "online" ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="↗" />
-        <MetricCard label={station.status === "online" ? "Humedad actual" : "Última humedad"} value={String(latest?.humidity ?? station.humidity)} unit="%" tone="gold" note={station.status === "online" ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="≈" />
-        <MetricCard label="Sensores activos" value={String(station.sensors.length)} tone="slate" note="Configurados en estación" icon="◉" />
-      </div>
-      <Panel title="Tendencia de mediciones" subtitle="Últimas 24 horas">
-        <div className="eco-detail-charts">
-          {(["voltage", "current", "humidity"] as MetricKey[]).map((metric) => (
-            <div className="eco-detail-chart" key={metric}><h3>{metricDetails[metric].label}</h3><TrendChart data={recentTrend} metric={metric} /></div>
-          ))}
+      <PageHeading eyebrow={`${station.id} · instalada el ${station.createdAt}`} title={station.name} description={`${station.location} · panel de ${station.ratedPower} W · ${station.sensors.join(" · ")}`} action={<div className="eco-report-actions"><StatusBadge online={station.status === "online"} /><Link className="eco-button" to="/monitoring">Ver en vivo →</Link></div>} />
+      <div className="eco-detail-hero">
+        <div className="eco-detail-ring">
+          <PerformanceRing value={performance} size={170} label="vs. sol · 7 días" />
+          <p>De lo que el sol permitía, este panel aprovechó {formatPercent(performance)} en la última semana.</p>
         </div>
+        <div className="eco-detail-stats">
+          <div><span>Energía · 30 días</span><strong>{(monthEnergy / 1000).toFixed(2)} <small>kWh</small></strong></div>
+          <div><span>Promedio por día</span><strong>{withData.length ? Math.round(monthEnergy / withData.length) : "—"} <small>Wh</small></strong></div>
+          <div><span>Mejor día</span><strong>{best ? `${Math.round(best.energy)} Wh` : "—"}</strong><small>{best ? formatDay(best.day) : ""}</small></div>
+          <div className={badDays.length ? "is-bad" : ""}><span>Días con bajo rendimiento</span><strong>{badDays.length}</strong><small>{badDays.length ? `Último: ${formatDay(badDays[badDays.length - 1].day)}` : "Ninguno en el mes"}</small></div>
+        </div>
+      </div>
+      <Panel title="Energía diaria · últimos 30 días" subtitle="Cada barra es un día. Verde: rindió bien · ámbar: regular · rojo: rindió poco con sol fuerte">
+        <DailyEnergyChart days={month} />
       </Panel>
-      <Panel title="Historial reciente" subtitle="Registros asociados a esta estación">
-        <MeasurementRows data={readings.slice(0, 8)} />
-      </Panel>
+      <div className="eco-dashboard-grid">
+        <Panel title="Historial de eventos" subtitle="Alertas registradas para esta estación">
+          {events.length ? <ul className="eco-timeline">
+            {events.map((alert) => <li key={alert.id} className={`is-${alert.severity}`}><strong>{alert.title}</strong><span>{alert.description}</span><small>{formatTime(alert.timestamp, true)} · {alert.resolved ? "Resuelta" : "Pendiente"}</small></li>)}
+          </ul> : <p className="eco-empty">Sin eventos registrados.</p>}
+        </Panel>
+        <Panel title="Ficha del panel">
+          <dl className="eco-spec-list">
+            <div><dt>Potencia nominal</dt><dd>{station.ratedPower} W</dd></div>
+            <div><dt>Voltaje de trabajo</dt><dd>{station.voltage} V</dd></div>
+            <div><dt>Sensores</dt><dd>{station.sensors.length}</dd></div>
+            <div><dt>Última señal</dt><dd>{formatRelativeTime(station.lastSeenMinutes)}</dd></div>
+          </dl>
+        </Panel>
+      </div>
     </div>
   );
 }
@@ -517,11 +615,11 @@ export function MonitoringPage() {
   const station = stations.find((item) => item.id === stationId) ?? stations[0];
   const readings = measurements.filter((item) => item.stationId === station.id).sort((a, b) => b.timestamp - a.timestamp);
   const latest = readings[0];
-  const recentTrend = readings.filter((item) => item.timestamp >= Date.now() - 24 * 60 * 60 * 1000).reverse();
+  const recentTrend = readings.filter((item) => item.timestamp >= Date.now() - DAY).reverse();
 
   return (
     <div className="eco-page">
-      <PageHeading eyebrow="Datos simulados" title="Monitoreo en tiempo real" description="Consulta las últimas lecturas de una estación y revisa sus tendencias recientes." action={<span className="eco-live-indicator"><i /> Prototipo de demostración</span>} />
+      <PageHeading eyebrow="Datos simulados" title="Monitoreo en tiempo real" description="Lo que está pasando ahora en una estación: cuánto genera, cuánto sol hay y si lo está aprovechando." action={<span className="eco-live-indicator"><i /> En vivo · prototipo</span>} />
       <div className="eco-monitor-toolbar">
         <label htmlFor="monitor-station">Estación seleccionada</label>
         <select id="monitor-station" className="eco-input" value={stationId} onChange={(event) => setStationId(event.target.value)}>
@@ -531,15 +629,15 @@ export function MonitoringPage() {
         <span className="eco-updated">Última actualización: {formatTime(latest?.timestamp ?? Date.now())}</span>
       </div>
       <div className="eco-metric-grid">
-        <MetricCard label={station.status === "online" ? "Voltaje actual" : "Último voltaje"} value={String(latest?.voltage ?? station.voltage)} unit="V" tone="green" note={station.status === "online" ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="ϟ" />
-        <MetricCard label={station.status === "online" ? "Corriente actual" : "Última corriente"} value={String(latest?.current ?? station.current)} unit="A" tone="blue" note={station.status === "online" ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="↗" />
-        <MetricCard label={station.status === "online" ? "Humedad actual" : "Última humedad"} value={String(latest?.humidity ?? station.humidity)} unit="%" tone="gold" note={station.status === "online" ? "Última lectura" : `Antes de la desconexión · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="≈" />
-        <MetricCard label="Comunicación" value={station.status === "online" ? "Activa" : "Interrumpida"} tone="slate" note={`Última señal · ${formatRelativeTime(station.lastSeenMinutes)}`} icon="◉" />
+        <StationLiveCards station={station} readings={readings} />
       </div>
-      <Panel title={`Tendencia · ${station.name}`} subtitle="Valores simulados para las últimas 24 horas">
-        <div className="eco-detail-charts">
+      <Panel title="Generación vs. sol disponible" subtitle={`${station.name} · últimas 24 horas`}>
+        <ProductionChart points={productionTimeline(recentTrend)} height={280} />
+      </Panel>
+      <Panel title="Sensores" subtitle="Últimas 24 horas">
+        <div className="eco-trend-grid">
           {(["voltage", "current", "humidity"] as MetricKey[]).map((metric) => (
-            <div className="eco-detail-chart" key={metric}><h3>{metricDetails[metric].label}</h3><TrendChart data={recentTrend} metric={metric} /></div>
+            <div key={metric} className="eco-mini-trend"><p>{metricDetails[metric].label}</p><TrendChart data={recentTrend} metric={metric} compact /></div>
           ))}
         </div>
       </Panel>
@@ -556,7 +654,7 @@ export function HistoryPage() {
   const [granularity, setGranularity] = useState("custom");
   const [startDate, setStartDate] = useState(() => dateInputValue(Date.now() - 24 * 60 * 60 * 1000));
   const [endDate, setEndDate] = useState(() => dateInputValue(Date.now()));
-  const [heatmapMetric, setHeatmapMetric] = useState<HeatmapMetric>("power");
+  const [heatmapMetric, setHeatmapMetric] = useState<HeatmapMetric>("energy");
   const [heatmapMonth, setHeatmapMonth] = useState(() => dateInputValue(Date.now()).slice(0, 7));
   const filtered = useMemo(() => measurements.filter((item) => {
     const date = dateInputValue(item.timestamp);
@@ -573,21 +671,16 @@ export function HistoryPage() {
       dateInputValue(item.timestamp) === dateString &&
       (stationId === "all" || item.stationId === stationId),
     );
-    const voltageValues = readings.map((item) => item.voltage).filter((value): value is number => typeof value === "number");
-    const currentValues = readings.map((item) => item.current).filter((value): value is number => typeof value === "number");
-    const powerValues = readings
-      .filter((item) => typeof item.voltage === "number" && typeof item.current === "number")
-      .map((item) => (item.voltage as number) * (item.current as number));
-    const average = (values: number[]) => values.length
-      ? values.reduce((sum, value) => sum + value, 0) / values.length
-      : null;
-    const value = heatmapMetric === "power"
-      ? average(powerValues)
-      : heatmapMetric === "voltage"
-        ? average(voltageValues)
-        : heatmapMetric === "current"
-          ? average(currentValues)
-          : readings.length;
+    const average = (key: MetricKey) => metricStats(readings, key).average;
+    const value = heatmapMetric === "energy"
+      ? (readings.length ? energyWh(readings) : null)
+      : heatmapMetric === "performance"
+        ? (() => { const ratio = averagePerformance(readings); return ratio === null ? null : ratio * 100; })()
+        : heatmapMetric === "uv"
+          ? metricStats(readings, "uv").max
+          : heatmapMetric === "records"
+            ? readings.length
+            : average(heatmapMetric);
     return {
       date,
       dateString,
@@ -600,28 +693,41 @@ export function HistoryPage() {
     .map((cell) => cell.value)
     .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
   const heatmapMax = heatmapValues.length ? Math.max(...heatmapValues) : 1;
+  const heatmapMin = heatmapValues.length ? Math.min(...heatmapValues) : 0;
+  // Rendimiento usa una escala fija (0–100 %) para que "malo" se vea malo aunque todo el mes sea malo.
+  const scaleMin = heatmapMetric === "performance" ? 40 : heatmapMin;
+  const scaleMax = heatmapMetric === "performance" ? 100 : heatmapMax;
+  // Escala entre el mínimo y el máximo del mes: antes se dividía solo por el máximo y casi todo caía en el tono más oscuro.
   const heatmapLevel = (value: number | null) => {
-    if (value === null || value <= 0) return 0;
-    const ratio = value / heatmapMax;
-    if (ratio >= 0.8) return 5;
-    if (ratio >= 0.58) return 4;
-    if (ratio >= 0.38) return 3;
-    if (ratio >= 0.2) return 2;
-    return 1;
+    if (value === null) return 0;
+    const ratio = scaleMax === scaleMin ? 1 : (value - scaleMin) / (scaleMax - scaleMin);
+    return Math.min(5, Math.max(1, 1 + Math.floor(ratio * 5)));
   };
   const heatmapMetricLabels: Record<HeatmapMetric, string> = {
-    power: "Índice de potencia",
+    energy: "Energía generada",
+    performance: "Rendimiento del panel",
+    uv: "UV máximo",
     voltage: "Voltaje promedio",
     current: "Corriente promedio",
     records: "Cantidad de registros",
   };
-  const heatmapUnit = heatmapMetric === "power"
-    ? "W estimados"
-    : heatmapMetric === "voltage"
-      ? "V"
-      : heatmapMetric === "current"
-        ? "A"
-        : "registros";
+  const heatmapUnits: Record<HeatmapMetric, string> = {
+    energy: "Wh",
+    performance: "%",
+    uv: "UVI",
+    voltage: "V",
+    current: "A",
+    records: "registros",
+  };
+  const heatmapUnit = heatmapUnits[heatmapMetric];
+  const formatHeatmapValue = (value: number) =>
+    value.toFixed(heatmapMetric === "records" || heatmapMetric === "energy" || heatmapMetric === "performance" ? 0 : 1);
+  const bestDay = heatmapCells.reduce<typeof heatmapCells[number] | undefined>((best, cell) =>
+    cell.value !== null && (!best || (best.value as number) < cell.value) ? cell : best, undefined);
+  const worstDay = heatmapCells.reduce<typeof heatmapCells[number] | undefined>((worst, cell) =>
+    cell.value !== null && (!worst || (worst.value as number) > cell.value) ? cell : worst, undefined);
+  const monthEnergy = energyWh(heatmapCells.length ? measurements.filter((item) =>
+    dateInputValue(item.timestamp).startsWith(heatmapMonth) && (stationId === "all" || item.stationId === stationId)) : []);
   const applyGranularity = (value: string) => {
     setGranularity(value);
     if (value === "custom") return;
@@ -647,8 +753,21 @@ export function HistoryPage() {
     setStartDate(date);
     setEndDate(date);
   };
+  const trendMetric: MetricKey = metric === "all" ? "power" : metric;
+  // Con todas las estaciones, un punto por momento (potencia sumada, el resto promediado); si no, se mezclan estaciones y la línea sale en serrucho.
+  const trendData = useMemo(() => {
+    const chronological = [...filtered].reverse();
+    if (stationId !== "all") return chronological;
+    const groups = new Map<number, Measurement[]>();
+    chronological.forEach((item) => groups.set(item.timestamp, [...(groups.get(item.timestamp) ?? []), item]));
+    return [...groups.entries()].map(([timestamp, items]) => {
+      const values = items.map((item) => item[trendMetric]).filter((value): value is number => typeof value === "number");
+      const total = values.reduce((sum, value) => sum + value, 0);
+      return { id: `all-${timestamp}`, stationId: "all", timestamp, [trendMetric]: values.length ? Number((trendMetric === "power" ? total : total / values.length).toFixed(2)) : undefined } as Measurement;
+    });
+  }, [filtered, stationId, trendMetric]);
   const incompleteCount = filtered.filter((reading) =>
-    (["voltage", "current", "humidity"] as MetricKey[]).some((key) => reading[key] === undefined),
+    sensorKeys.some((key) => reading[key] === undefined),
   ).length;
 
   return (
@@ -657,7 +776,7 @@ export function HistoryPage() {
       <Panel title="Filtros de consulta" subtitle="Selecciona las estaciones y el periodo de interés">
         <div className="eco-filters eco-history-filters">
           <label>Estación<select className="eco-input" value={stationId} onChange={(event) => setStationId(event.target.value)}><option value="all">Todas las estaciones</option>{stations.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}</select></label>
-          <label>Variable<select className="eco-input" value={metric} onChange={(event) => setMetric(event.target.value as MetricKey | "all")}><option value="all">Todas las variables</option><option value="voltage">Voltaje</option><option value="current">Corriente</option><option value="humidity">Humedad</option></select></label>
+          <label>Variable<select className="eco-input" value={metric} onChange={(event) => setMetric(event.target.value as MetricKey | "all")}><option value="all">Todas las variables</option><option value="power">Potencia (V×A)</option><option value="uv">Radiación UV</option><option value="voltage">Voltaje</option><option value="current">Corriente</option><option value="humidity">Humedad</option></select></label>
           <label>Periodo<select className="eco-input" value={granularity} onChange={(event) => applyGranularity(event.target.value)}><option value="day">Hoy</option><option value="week">Esta semana</option><option value="month">Este mes</option><option value="year">Este año</option><option value="custom">Personalizado</option></select></label>
           <label>Desde<input className="eco-input" type="date" value={startDate} max={endDate} onChange={(event) => { setGranularity("custom"); setStartDate(event.target.value); }} /></label>
           <label>Hasta<input className="eco-input" type="date" value={endDate} min={startDate} onChange={(event) => { setGranularity("custom"); setEndDate(event.target.value); }} /></label>
@@ -692,7 +811,9 @@ export function HistoryPage() {
             <label className="eco-heatmap-select">
               <span>Medir por</span>
               <select className="eco-input" value={heatmapMetric} onChange={(event) => setHeatmapMetric(event.target.value as HeatmapMetric)}>
-                <option value="power">Índice de potencia</option>
+                <option value="energy">Energía generada (Wh)</option>
+                <option value="performance">Rendimiento vs. sol (%)</option>
+                <option value="uv">UV máximo</option>
                 <option value="voltage">Voltaje promedio</option>
                 <option value="current">Corriente promedio</option>
                 <option value="records">Cantidad de registros</option>
@@ -700,7 +821,12 @@ export function HistoryPage() {
             </label>
             <span>{heatmapCells.filter((cell) => cell.count > 0).length} días con registros</span>
           </div>
-          <div className="eco-month-calendar">
+          <div className="eco-month-highlights">
+            <div><span>Energía del mes</span><strong>{(monthEnergy / 1000).toFixed(2)} <small>kWh</small></strong></div>
+            <div><span>Mejor día</span><strong>{bestDay ? `${bestDay.date.getDate()} · ${formatHeatmapValue(bestDay.value as number)} ${heatmapUnit}` : "—"}</strong></div>
+            <div><span>Peor día</span><strong>{worstDay ? `${worstDay.date.getDate()} · ${formatHeatmapValue(worstDay.value as number)} ${heatmapUnit}` : "—"}</strong></div>
+          </div>
+          <div className="eco-month-calendar" data-scale={heatmapMetric}>
             {["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].map((day) => (
               <span className="eco-month-weekday" key={day}>{day}</span>
             ))}
@@ -713,32 +839,36 @@ export function HistoryPage() {
                 disabled={cell.future}
                 className={`eco-month-day heatmap-level-${cell.future ? 0 : heatmapLevel(cell.value)} ${cell.dateString === startDate && startDate === endDate ? "is-selected" : ""}`}
                 onClick={() => selectCalendarDay(cell.dateString)}
-                aria-label={`${cell.dateString}: ${cell.value === null ? "sin datos" : `${cell.value.toFixed(heatmapMetric === "records" ? 0 : 1)} ${heatmapUnit}`}`}
+                aria-label={`${cell.dateString}: ${cell.value === null ? "sin datos" : `${formatHeatmapValue(cell.value)} ${heatmapUnit}`}`}
                 title={cell.future
                   ? "Fecha futura"
-                  : `${new Intl.DateTimeFormat("es-EC", { day: "numeric", month: "short", year: "numeric" }).format(cell.date)} · ${cell.value === null ? "Sin datos" : `${heatmapMetricLabels[heatmapMetric]}: ${cell.value.toFixed(heatmapMetric === "records" ? 0 : 1)} ${heatmapUnit}`} · ${cell.count} registro(s)`}
+                  : `${new Intl.DateTimeFormat("es-EC", { day: "numeric", month: "short", year: "numeric" }).format(cell.date)} · ${cell.value === null ? "Sin datos" : `${heatmapMetricLabels[heatmapMetric]}: ${formatHeatmapValue(cell.value)} ${heatmapUnit}`} · ${cell.count} registro(s)`}
               >
                 <span className="eco-month-day-number">{cell.date.getDate()}</span>
                 <strong>
-                  {cell.value === null ? "—" : `${cell.value.toFixed(heatmapMetric === "records" ? 0 : 1)}${heatmapMetric === "records" ? "" : ` ${heatmapUnit}`}`}
+                  {cell.value === null ? "—" : `${formatHeatmapValue(cell.value)}${heatmapMetric === "records" ? "" : ` ${heatmapUnit}`}`}
                 </strong>
                 <small>{cell.count ? `${cell.count} lecturas` : cell.future ? "" : "Sin datos"}</small>
               </button>
             ))}
           </div>
-          <div className="eco-heatmap-footer">
+          <div className="eco-heatmap-footer" data-scale={heatmapMetric}>
             <div className="eco-calendar-legend">
               <span><i className="heatmap-level-0" /> Sin datos</span>
-              <span><i className="heatmap-level-1" /> Menor</span>
-              <span><i className="heatmap-level-5" /> Mayor</span>
               <span>Color: {heatmapMetricLabels[heatmapMetric]}</span>
             </div>
-            <div className="eco-heatmap-scale" aria-label="Escala de intensidad">{[0, 1, 2, 3, 4, 5].map((level) => <i key={level} className={`heatmap-level-${level}`} />)}</div>
+            <div className="eco-heatmap-scale" aria-label="Escala de intensidad">
+              <span>{heatmapValues.length ? `${formatHeatmapValue(scaleMin)} ${heatmapUnit}` : "Menor"}</span>
+              {[1, 2, 3, 4, 5].map((level) => <i key={level} className={`heatmap-level-${level}`} />)}
+              <span>{heatmapValues.length ? `${formatHeatmapValue(scaleMax)} ${heatmapUnit}` : "Mayor"}</span>
+            </div>
           </div>
           <p className="eco-calendar-note">
-            {heatmapMetric === "power"
-              ? "El índice diario usa V×A como referencia de potencia instantánea; no equivale a energía acumulada en Wh hasta integrar la medición durante el tiempo."
-              : "La escala se calcula entre los valores disponibles del periodo seleccionado. Cada celda representa el promedio diario."}
+            {heatmapMetric === "energy"
+              ? "Energía = potencia (V × A) acumulada durante el día. Los colores van del día que menos generó al que más generó en este mes."
+              : heatmapMetric === "performance"
+                ? `Compara lo que generó el panel con lo que debería generar según la radiación UV medida. Un día rojo con UV alto indica que algo puede estar tapando el panel (sombra, suciedad, hojas). Se marca alerta por debajo del ${LOW_PERFORMANCE * 100}%.`
+                : "La escala va del valor más bajo al más alto de este mes."}
           </p>
         </Panel>
         <Panel title="Disponibilidad del periodo" subtitle={`${filtered.length} registros · ${incompleteCount} incompletos`}>
@@ -749,8 +879,8 @@ export function HistoryPage() {
           <p className="eco-calendar-note">El porcentaje frente a lecturas esperadas estará disponible al definir la frecuencia de muestreo de cada estación.</p>
         </Panel>
       </div>
-      <Panel title={`Tendencia histórica · ${metric === "all" ? "Voltaje" : metricDetails[metric].label}`} subtitle={`${filtered.length} registros en el rango`}>
-        <TrendChart data={[...filtered].reverse()} metric={metric === "all" ? "voltage" : metric} />
+      <Panel title={`Tendencia histórica · ${metricDetails[trendMetric].label}`} subtitle={stationId === "all" ? `Todas las estaciones · ${trendMetric === "power" ? "potencia sumada" : "promedio"} por momento` : `${filtered.length} registros en el rango`}>
+        <TrendChart data={trendData} metric={trendMetric} />
       </Panel>
       <Panel title="Registros" subtitle="Las mediciones incompletas muestran el campo faltante como —">
         <MeasurementRows data={filtered} metric={metric} />
@@ -819,7 +949,7 @@ export function AnalysisPage() {
   const labelA = mode === "stations" ? stations.find((item) => item.id === stationA)?.name ?? "Estación A" : "Periodo A";
   const labelB = mode === "stations" ? stations.find((item) => item.id === stationB)?.name ?? "Estación B" : "Periodo B";
   const downloadComparison = () => {
-    const metrics = (["voltage", "current", "humidity"] as MetricKey[]).map((key) => {
+    const metrics = allKeys.map((key) => {
       const a = metricStats(periodA, key);
       const b = metricStats(periodB, key);
       return [
@@ -855,7 +985,7 @@ export function AnalysisPage() {
           </label>
           <label>Variable
             <select className="eco-input" value={metric} onChange={(event) => setMetric(event.target.value as MetricKey)}>
-              <option value="voltage">Voltaje (V)</option><option value="current">Corriente (A)</option><option value="humidity">Humedad (%)</option>
+              <option value="power">Potencia (W)</option><option value="uv">Radiación UV</option><option value="voltage">Voltaje (V)</option><option value="current">Corriente (A)</option><option value="humidity">Humedad (%)</option>
             </select>
           </label>
           {mode !== "custom" && <>
@@ -902,62 +1032,66 @@ export function AnalysisPage() {
 }
 
 export function InsightsPage() {
-  const now = new Date();
-  const currentEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  const currentStart = new Date(currentEnd);
-  currentStart.setDate(currentStart.getDate() - 30);
-  const previousStart = new Date(currentStart);
-  previousStart.setDate(previousStart.getDate() - 30);
-  const previousEnd = currentStart;
-  const currentMeasurements = periodMeasurements(currentStart, currentEnd);
-  const previousMeasurements = periodMeasurements(previousStart, previousEnd);
-
-  const summaries = stations.map((station) => {
-    const current = currentMeasurements.filter((item) => item.stationId === station.id);
-    const previous = previousMeasurements.filter((item) => item.stationId === station.id);
-    const incomplete = current.filter((item) =>
-      (["voltage", "current", "humidity"] as MetricKey[]).some((key) => item[key] === undefined),
-    ).length;
-    const readings = (["voltage", "current", "humidity"] as MetricKey[]).map((key) => {
-      const before = metricStats(previous, key);
-      const after = metricStats(current, key);
-      return {
-        key,
-        ...after,
-        change: percentChange(before.average, after.average),
-      };
-    });
-    return { station, current, previous, incomplete, readings };
-  });
+  const since = Date.now() - 30 * DAY;
+  const ranking = stations.map((station) => {
+    const readings = stationReadings(station.id, since);
+    const days = dailySummaries(readings, 30);
+    // Rendimiento de la última semana: un promedio de 30 días esconde un panel que se tapó hace pocos días.
+    const performance = averagePerformance(readings.filter((item) => item.timestamp >= Date.now() - 7 * DAY && (item.uv ?? 0) >= HIGH_UV));
+    const energy = days.reduce((sum, day) => sum + day.energy, 0);
+    const badDays = days.filter((day) => day.performance !== null && day.performance < LOW_PERFORMANCE);
+    const missingDays = days.filter((day) => !day.count).length;
+    const incomplete = readings.filter((item) => sensorKeys.some((key) => item[key] === undefined)).length;
+    return { station, performance, energy, perWatt: energy / station.ratedPower, badDays, missingDays, incomplete };
+  }).sort((a, b) => (b.performance ?? 0) - (a.performance ?? 0));
+  const maxEnergy = Math.max(...ranking.map((item) => item.energy), 1);
+  const findings = ranking.flatMap(({ station, performance, badDays, missingDays, incomplete }) => [
+    ...(badDays.length ? [{ tone: "bad", text: `${station.id} rindió poco con sol fuerte en ${badDays.length} día(s), el último el ${formatDay(badDays[badDays.length - 1].day)}. Revisar si hay sombra, hojas o suciedad sobre el panel.` }] : []),
+    ...(station.status === "offline" ? [{ tone: "bad", text: `${station.id} no envía datos desde hace ${station.lastSeenMinutes} min. Revisar alimentación o conexión.` }] : []),
+    ...(missingDays ? [{ tone: "warn", text: `${station.id} tiene ${missingDays} día(s) sin ninguna lectura en el mes.` }] : []),
+    ...(incomplete ? [{ tone: "warn", text: `${station.id} envió ${incomplete} lectura(s) con algún sensor vacío.` }] : []),
+    ...(performance !== null && performance >= 0.8 && !badDays.length ? [{ tone: "good", text: `${station.id} aprovecha bien el sol (${formatPercent(performance)}).` }] : []),
+  ]).sort((a, b) => ["bad", "warn", "good"].indexOf(a.tone) - ["bad", "warn", "good"].indexOf(b.tone));
+  const best = ranking.reduce((top, item) => item.perWatt > top.perWatt ? item : top, ranking[0]);
 
   return (
     <div className="eco-page">
-      <PageHeading
-        eyebrow="Síntesis estadística · Prototipo"
-        title="Resumen inteligente"
-        description="Resumen automático por reglas estadísticas: tendencias, variaciones, incidencias y completitud de registros."
-        action={<span className="eco-demo-label"><span /> Reglas estadísticas · sin IA</span>}
-      />
-      <Panel title="Resumen del periodo" subtitle={`${dateInputValue(currentStart.getTime())} — ${dateInputValue(currentEnd.getTime() - 1)} frente a los 30 días anteriores`}>
-        <div className="eco-insight-grid">
-          {summaries.map(({ station, current, incomplete, readings }) => (
-            <article className="eco-insight-card" key={station.id}>
-              <div className="eco-insight-card-heading"><span className={`eco-station-symbol ${station.status === "online" ? "" : "offline"}`}>⌁</span><div><h3>{station.name}</h3><span>{station.id} · <StatusBadge online={station.status === "online"} /></span></div></div>
-              <p className="eco-insight-summary">
-                {current.length
-                  ? `Se recibieron ${current.length} mediciones en el periodo. ${incomplete ? `${incomplete} registro(s) presentan campos incompletos.` : "Los registros del periodo incluyen las variables previstas."}`
-                  : "No se encontraron mediciones en el periodo seleccionado."}
-                {" "}{station.status === "offline" ? "La estación figura sin comunicación." : "La estación figura conectada."}
-              </p>
-              <div className="eco-insight-metrics">
-                {readings.map((item) => <div key={item.key}><span>{metricDetails[item.key].label}</span><strong>{item.average?.toFixed(1) ?? "—"} {metricDetails[item.key].unit}</strong><small>{item.change === null ? "Sin referencia comparable" : `${formatChange(item.change)} frente al periodo anterior`}</small></div>)}
-              </div>
-            </article>
+      <PageHeading eyebrow="Últimos 30 días · reglas automáticas" title="Diagnóstico de paneles" description="Qué paneles rinden mejor, cuáles necesitan revisión y por qué, en palabras simples." action={<span className="eco-demo-label"><span /> Reglas estadísticas · sin IA</span>} />
+      <div className="eco-dashboard-grid">
+        <Panel title="Ranking de rendimiento" subtitle="Cuánto aprovechó cada panel el sol fuerte en los últimos 7 días">
+          <ol className="eco-ranking">
+            {ranking.map((item, index) => (
+              <li key={item.station.id}>
+                <span className="eco-ranking-pos">{index + 1}</span>
+                <div className="eco-ranking-info">
+                  <Link to={`/stations/${item.station.id}`}><strong>{item.station.name}</strong></Link>
+                  <div className="eco-ranking-bar"><i style={{ width: `${Math.min(100, (item.performance ?? 0) * 100)}%`, background: performanceColor(item.performance) }} /></div>
+                  <small>{(item.energy / 1000).toFixed(2)} kWh en 30 días · {Math.round(item.perWatt)} Wh por cada W instalado</small>
+                </div>
+                <strong className="eco-ranking-value" style={{ color: performanceColor(item.performance) }}>{formatPercent(item.performance)}</strong>
+              </li>
+            ))}
+          </ol>
+        </Panel>
+        <Panel title="Hallazgos" subtitle={`${findings.filter((item) => item.tone === "bad").length} para atender · ${findings.filter((item) => item.tone === "warn").length} a vigilar`}>
+          <ul className="eco-findings">
+            {findings.map((item, index) => <li key={index} className={`is-${item.tone}`}>{item.text}</li>)}
+          </ul>
+        </Panel>
+      </div>
+      <Panel title="Energía del mes por estación" subtitle={`Mayor producción por W instalado: ${best.station.name}`}>
+        <div className="eco-energy-bars">
+          {ranking.map((item) => (
+            <div key={item.station.id}>
+              <span>{item.station.id}</span>
+              <div><i style={{ width: `${(item.energy / maxEnergy) * 100}%` }} /></div>
+              <strong>{(item.energy / 1000).toFixed(2)} kWh</strong>
+            </div>
           ))}
         </div>
       </Panel>
       <div className="eco-insight-footer">
-        <span>Las conclusiones comparan promedios; no implican causalidad ni aplican umbrales técnicos.</span>
+        <span>El rendimiento compara la energía real con la que el UV medido permitiría. Es una aproximación: no reemplaza una inspección del panel.</span>
         <Link className="eco-text-link" to="/analysis">Abrir análisis comparativo →</Link>
       </div>
     </div>
@@ -981,7 +1115,7 @@ export function AlertsPage() {
     return reading.stationId === stationId && date >= startDate && date <= endDate;
   });
   const incompleteReadings = availabilityReadings.filter((reading) =>
-    (["voltage", "current", "humidity"] as MetricKey[]).some((key) => reading[key] === undefined),
+    sensorKeys.some((key) => reading[key] === undefined),
   ).length;
   const interval = Number(intervalMinutes);
   const periodDays = Math.floor(
@@ -1092,7 +1226,7 @@ export function ReportsPage() {
       ? String(Number(year) - 1)
       : `${dateInputValue(previousStart.getTime())} — ${dateInputValue(previousEnd.getTime() - 1)}`;
   const downloadReport = () => {
-    const reportMetrics = (["voltage", "current", "humidity"] as MetricKey[]).map((key) => {
+    const reportMetrics = allKeys.map((key) => {
       const currentStats = reportStats(rows, key);
       const previousStats = reportStats(previousRows, key);
       return [
@@ -1113,7 +1247,7 @@ export function ReportsPage() {
 
   return (
     <div className="eco-page">
-      <PageHeading eyebrow="Análisis" title="Reportes" description="Genera resúmenes mensuales o anuales, compara con el periodo anterior y exporta la información." action={<div className="eco-report-actions"><button className="eco-button eco-print-button" onClick={() => window.print()}>↓ Imprimir / Guardar PDF</button><button className="eco-button" onClick={downloadReport}>↓ Descargar CSV</button></div>} />
+      <PageHeading eyebrow="Análisis" title="Reportes" description="Genera resúmenes mensuales o anuales, compara con el periodo anterior y exporta la información." action={<div className="eco-report-actions"><button className="eco-button eco-print-button" onClick={() => window.print()}>↓ Imprimir / Guardar PDF</button><button className="eco-button" onClick={downloadReport}>↓ Resumen CSV</button></div>} />
       <Panel title="Parámetros del reporte" subtitle="Selecciona una estación y un periodo para generar las estadísticas">
         <div className="eco-filters eco-report-filters">
           <label>Estación<select className="eco-input" value={stationId} onChange={(event) => setStationId(event.target.value)}>{stations.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}</select></label>
@@ -1124,9 +1258,23 @@ export function ReportsPage() {
           <span className="eco-report-date">Periodo: {reportLabel} · comparación: {previousLabel}</span>
         </div>
       </Panel>
+      <Panel title="Descargar datos crudos" subtitle="Todas las lecturas tal como llegaron, una fila por medición, para analizarlas en Excel, Python, R u otra herramienta">
+        <div className="eco-raw-download">
+          <div>
+            <strong>{rows.length.toLocaleString("es-EC")} lecturas</strong>
+            <span>{station.name} · {reportLabel}</span>
+            <small>Columnas: estación, fecha y hora, voltaje, corriente, potencia, humedad y UV. Las celdas vacías son datos que el sensor no envió.</small>
+          </div>
+          <div className="eco-report-actions">
+            <button className="eco-button" disabled={!rows.length} onClick={() => downloadMeasurements(rows, `datos-crudos-${station.id.toLowerCase()}-${dateInputValue(reportStart.getTime())}.csv`)}>↓ Esta estación</button>
+            <button className="eco-button eco-button-secondary" onClick={() => downloadMeasurements(periodMeasurements(reportStart, reportEnd), `datos-crudos-todas-${dateInputValue(reportStart.getTime())}.csv`)}>↓ Todas las estaciones</button>
+          </div>
+        </div>
+      </Panel>
       <div className="eco-report-title"><div><p className="eco-eyebrow">Resumen del periodo</p><h2>{station.name}</h2><p>{station.location} · {rows.length} registros recibidos · {previousRows.length} en el periodo anterior</p></div><span className="eco-demo-label"><span /> Datos simulados</span></div>
       <div className="eco-report-grid">
-        {(["voltage", "current", "humidity"] as MetricKey[]).map((key) => {
+        <article className="eco-report-card card-power"><p>Energía generada <small>(kWh)</small></p><strong>{(energyWh(rows) / 1000).toFixed(2)}<small> total</small></strong><div><span>Rendimiento vs. sol <b>{(() => { const ratio = averagePerformance(rows); return ratio === null ? "—" : `${Math.round(ratio * 100)}%`; })()}</b></span></div><div className="eco-report-change"><span>Vs. anterior</span><b>{formatChange(percentChange(energyWh(previousRows), energyWh(rows)))}</b></div></article>
+        {allKeys.map((key) => {
           const value = reportStats(rows, key);
           const previous = reportStats(previousRows, key);
           return <article className="eco-report-card" key={key}><p>{metricDetails[key].label} <small>({metricDetails[key].unit})</small></p><strong>{value.average?.toFixed(1) ?? "—"}<small> promedio</small></strong><div><span>Mín. <b>{value.min?.toFixed(1) ?? "—"}</b></span><span>Máx. <b>{value.max?.toFixed(1) ?? "—"}</b></span></div><div className="eco-report-change"><span>Vs. anterior</span><b>{formatChange(percentChange(previous.average, value.average))}</b></div></article>;
@@ -1134,7 +1282,7 @@ export function ReportsPage() {
       </div>
       <Panel title="Comportamiento durante el periodo" subtitle={`${rows.length} registros · comparación con ${previousLabel}`}>
         <div className="eco-detail-charts">
-          {(["voltage", "current", "humidity"] as MetricKey[]).map((metric) => <div className="eco-detail-chart" key={metric}><h3>{metricDetails[metric].label}</h3><TrendChart data={rows} metric={metric} /></div>)}
+          {allKeys.map((metric) => <div className="eco-detail-chart" key={metric}><h3>{metricDetails[metric].label}</h3><TrendChart data={rows} metric={metric} /></div>)}
         </div>
       </Panel>
     </div>
@@ -1153,7 +1301,7 @@ export function SettingsPage() {
       <form onSubmit={saveDemo}>
         <Panel title="Alertas de medición" subtitle="Los límites deben definirse con el equipo técnico; no hay valores predeterminados.">
           <div className="eco-settings-grid">
-            {(["voltage", "current", "humidity"] as MetricKey[]).map((metric) => (
+            {sensorKeys.map((metric) => (
               <fieldset className="eco-threshold-field" key={metric}>
                 <legend>{metricDetails[metric].label} ({metricDetails[metric].unit})</legend>
                 <label>Mínimo<input className="eco-input" type="number" step="any" placeholder="Sin configurar" /></label>
